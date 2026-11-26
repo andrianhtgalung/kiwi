@@ -26,7 +26,10 @@ const I={
   wave:'<path d="M3 12c2-5 4-5 6 0s4 5 6 0 4-5 6 0"/>',
   user:'<circle cx="12" cy="8.5" r="4"/><path d="M4.5 20a7.5 7.5 0 0 1 15 0"/>',
   disc:'<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="2.2"/>',
-  next2:'<path d="M5 12h12M13 7l5 5-5 5"/>'
+  next2:'<path d="M5 12h12M13 7l5 5-5 5"/>',
+  chat:'<path d="M4 5.5h16a1 1 0 0 1 1 1V16a1 1 0 0 1-1 1h-9.5L6 20.5V17H4a1 1 0 0 1-1-1V6.5a1 1 0 0 1 1-1z"/>',
+  logout:'<path d="M14 4h5a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-5M10 8l-4 4 4 4M6 12h10"/>',
+  send:'<path d="M21 3 10.5 13.5M21 3l-6.5 18-4-7.5L3 9.5z"/>'
 };
 const ic=(n,c='')=>`<svg class="ic ${c}" viewBox="0 0 24 24" aria-hidden="true">${I[n]}</svg>`;
 
@@ -239,7 +242,7 @@ const API='api/api.php';let SERVER=false;
 async function api(action,opts={}){
   const r=await fetch(API+'?action='+action,opts);let data=null;
   try{data=await r.json()}catch(e){throw new Error('Respon server bukan JSON (status '+r.status+')')}
-  if(!r.ok||data&&data.ok===false)throw new Error(data&&data.error||'Server error '+r.status);
+  if(!r.ok||data&&data.ok===false){const er=new Error(data&&data.error||'Server error '+r.status);er.status=r.status;throw er}
   return data;
 }
 function addServerSong(s){
@@ -417,7 +420,17 @@ function vLibrary(){return `<div class="sec-head"><h1>Koleksi kamu</h1><span sty
 /* ============ rendering ============ */
 function renderMain(reset){
   LISTS.length=0;const el=$('#view');
-  if(view.type==='search'){
+  if(view.type==='messages'||view.type==='chat'){
+    // tampilan pesan hanya digambar saat berpindah halaman; pembaruannya ditangani sendiri (polling),
+    // supaya ketikan dan posisi gulir tidak hilang setiap kali pemutar musik memanggil refresh()
+    if(reset){
+      el.className='view'+(SERVER&&ME&&view.type==='chat'?' chat-view':'');
+      if(!SERVER)el.innerHTML=`<div class="empty"><b>Pesan butuh server PHP</b><span>Buka aplikasi lewat XAMPP atau <code>php -S</code> supaya akun dan pesan bisa dipakai.</span></div>`;
+      else if(!ME)el.innerHTML=vAuth();
+      else if(view.type==='messages'){el.innerHTML=vMessages();drawConvs();loadConvs().catch(authErr)}
+      else{el.innerHTML=vChat();openChat(view.arg)}
+    }
+  }else if(view.type==='search'){
     if(!$('#q')||reset){el.className='view';el.innerHTML=vSearchShell();$('#q').value=QUERY;$('#q').addEventListener('input',e=>{QUERY=e.target.value;LISTS.length=0;$('#results').innerHTML=vResults()});if(reset&&window.innerWidth>760)$('#q').focus()}
     $('#results').innerHTML=vResults();
   }else{
@@ -427,11 +440,13 @@ function renderMain(reset){
   }
   if(reset)$('#scroll').scrollTop=0;
   $('#btn-back').disabled=!hist.length;
-  $('#tabbar').querySelectorAll('button').forEach(b=>b.classList.toggle('on',b.dataset.go===view.type||(b.dataset.go==='library'&&['liked','playlist','local'].includes(view.type))));
+  $('#tabbar').querySelectorAll('button').forEach(b=>b.classList.toggle('on',b.dataset.go===view.type||(b.dataset.go==='library'&&['liked','playlist','local'].includes(view.type))||(b.dataset.go==='messages'&&view.type==='chat')));
 }
 function renderSide(){
-  $('#nav').innerHTML=`<button class="${view.type==='home'?'on':''}" data-act="go" data-go="home">${ic('home')} Beranda</button><button class="${view.type==='search'?'on':''}" data-act="go" data-go="search">${ic('search')} Cari</button>`;
+  $('#nav').innerHTML=`<button class="${view.type==='home'?'on':''}" data-act="go" data-go="home">${ic('home')} Beranda</button><button class="${view.type==='search'?'on':''}" data-act="go" data-go="search">${ic('search')} Cari</button>${SERVER?`<button class="${view.type==='messages'||view.type==='chat'?'on':''}" data-act="go" data-go="messages">${ic('chat')} Pesan${badge(UNREAD)}</button>`:''}`;
   $('#lib').innerHTML=libItems();
+  renderAcct();
+  const tm=$('#tab-msg');if(tm){tm.hidden=!SERVER;tm.innerHTML=`${ic('chat','lg')}Pesan${badge(UNREAD)}`}
 }
 function renderPanel(){
   const b=$('#panel-body');const t=get(P.cur);
@@ -556,6 +571,155 @@ addEventListener('dragleave',()=>{if(--dragN<=0){dragN=0;$('#drop').hidden=true}
 addEventListener('dragover',e=>e.preventDefault());
 addEventListener('drop',e=>{e.preventDefault();dragN=0;$('#drop').hidden=true;if(e.dataTransfer.files.length)importFiles(e.dataTransfer.files)});
 
+/* ============ akun & pesan ============ */
+let ME=null,UNREAD=0,AUTH_MODE='login',CONVS=[],convsLoaded=false,sending=false,pollT,uqT;
+const seenUnread=new Map();
+const CHAT={peer:null,ids:new Set(),last:0,busy:false,again:false};
+const jpost=body=>({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+const badge=n=>n?`<span class="badge">${n>99?'99+':n}</span>`:'';
+const pad2=n=>String(n).padStart(2,'0');
+const hm=d=>`${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+function avatar(u,cls=''){const n=(u.display||u.username||'?').trim();return `<span class="av ${cls}" style="--h:${hash(u.username)%360}" aria-hidden="true">${esc(n[0].toUpperCase())}</span>`}
+function dayLabel(d){const t=new Date(),y=new Date();y.setDate(t.getDate()-1);
+  if(d.toDateString()===t.toDateString())return 'Hari ini';if(d.toDateString()===y.toDateString())return 'Kemarin';
+  try{return d.toLocaleDateString('id-ID',{weekday:'long',day:'numeric',month:'long'})}catch(e){return d.toDateString()}}
+function shortTime(iso){const d=new Date(iso);if(d.toDateString()===new Date().toDateString())return hm(d);
+  try{return d.toLocaleDateString('id-ID',{day:'numeric',month:'short'})}catch(e){return d.toDateString()}}
+function resetAccount(){ME=null;UNREAD=0;CONVS=[];seenUnread.clear();convsLoaded=false;CHAT.peer=null;CHAT.ids=new Set();CHAT.last=0}
+// dipanggil saat request gagal; true kalau penyebabnya sesi habis
+function authErr(e){
+  if(e&&e.status===401&&ME){resetAccount();renderSide();toast('Sesi berakhir. Silakan masuk lagi.');
+    if(view.type==='messages'||view.type==='chat')renderMain(true);return true}
+  return false}
+function setUnread(n){n=+n||0;if(n!==UNREAD){UNREAD=n;renderSide()}}
+
+function renderAcct(){
+  const el=$('#acct');if(!el)return;
+  if(!SERVER){el.innerHTML='';return}
+  el.innerHTML=ME
+    ?`<div class="acct"><button class="acct-me" data-act="go" data-go="messages" title="Buka pesan">${avatar(ME,'sm')}<span><b>${esc(ME.display)}</b><small>@${esc(ME.username)}</small></span></button><button class="icon-btn" data-act="logout" title="Keluar" aria-label="Keluar">${ic('logout')}</button></div>`
+    :`<button class="ghost-btn acct-in" data-act="go" data-go="messages">${ic('user','sm')} Masuk / Daftar</button>`;
+}
+
+function vAuth(){
+  const reg=AUTH_MODE==='register';
+  return `<div class="auth"><h1>${reg?'Buat akun':'Masuk'}</h1>
+  <p class="auth-sub">${reg?'Daftar untuk berkirim pesan dengan pengguna lain di Gelombang.':'Masuk untuk membuka dan mengirim pesan.'}</p>
+  <div class="seg"><button type="button" data-act="authmode" data-mode="login" class="${reg?'':'on'}">Masuk</button><button type="button" data-act="authmode" data-mode="register" class="${reg?'on':''}">Daftar</button></div>
+  <form class="auth-form" data-form="auth">
+    ${reg?`<label>Nama tampilan (opsional)<input name="display" maxlength="40" autocomplete="nickname" placeholder="Misalnya: Rara"></label>`:''}
+    <label>Nama pengguna<input name="username" required minlength="3" maxlength="20" pattern="[A-Za-z0-9_]{3,20}" title="3–20 karakter: huruf, angka, garis bawah" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="huruf, angka, garis bawah"></label>
+    <label>Kata sandi<input name="password" type="password" required minlength="6" maxlength="72" autocomplete="${reg?'new-password':'current-password'}" placeholder="minimal 6 karakter"></label>
+    <p class="form-err" id="auth-err" role="alert"></p>
+    <button class="pill-btn" type="submit">${reg?'Daftar':'Masuk'}</button>
+  </form></div>`;
+}
+async function doAuth(f){
+  const reg=AUTH_MODE==='register',fd=new FormData(f),btn=f.querySelector('[type=submit]'),err=$('#auth-err');
+  const body={username:fd.get('username'),password:fd.get('password')};if(reg)body.display=fd.get('display')||'';
+  err.textContent='';btn.disabled=true;
+  try{const r=await api(reg?'register':'login',jpost(body));
+    ME=r.user;toast(reg?`Akun dibuat. Selamat datang, ${ME.display}!`:`Halo lagi, ${ME.display}!`);
+    renderSide();renderMain(true);schedulePoll()}
+  catch(e){err.textContent=e.message;btn.disabled=false}
+}
+
+function vMessages(){
+  return `<div class="sec-head"><h1>Pesan</h1></div>
+  <div class="me-line">Masuk sebagai <b>${esc(ME.display)}</b> (@${esc(ME.username)}) · <button type="button" data-act="logout">Keluar</button></div>
+  <label class="sbox">${ic('search')}<input id="uq" type="search" placeholder="Cari pengguna untuk mulai chat" autocomplete="off" aria-label="Cari pengguna"></label>
+  <section class="sec" id="usec" hidden><h2>Hasil pencarian</h2><div class="convs" id="uresults"></div></section>
+  <section class="sec"><h2>Percakapan</h2><div class="convs" id="convs"></div></section>`;
+}
+function drawConvs(){
+  const el=$('#convs');if(!el)return;
+  el.innerHTML=CONVS.length?CONVS.map(c=>`<button class="conv${c.unread?' unread':''}" data-act="go" data-go="chat:${esc(c.peer.username)}">${avatar(c.peer)}<span class="conv-t"><b>${esc(c.peer.display)}</b><small>${c.last.mine?'Kamu: ':''}${esc(c.last.text.replace(/\s+/g,' '))}</small></span><span class="conv-m"><small>${esc(shortTime(c.last.time))}</small>${badge(c.unread)}</span></button>`).join('')
+    :`<div class="empty"><b>Belum ada percakapan</b><span>Cari nama pengguna di kolom atas, lalu pilih untuk mulai mengobrol.</span></div>`;
+}
+async function loadConvs(){
+  const r=await api('conversations');CONVS=r.conversations;
+  CONVS.forEach(c=>{const u=c.peer.username,prev=seenUnread.get(u)||0;
+    if(convsLoaded&&c.unread>prev&&!(view.type==='chat'&&view.arg===u))toast('Pesan baru dari '+c.peer.display);
+    seenUnread.set(u,c.unread)});
+  convsLoaded=true;setUnread(r.unread);drawConvs();
+}
+async function searchUsers(q){
+  const sec=$('#usec'),box=$('#uresults');if(!sec)return;
+  if(!q){sec.hidden=true;return}
+  try{const r=await api('users&q='+encodeURIComponent(q));
+    const inp=$('#uq');if(!inp||inp.value.trim()!==q)return;   // hasil usang, abaikan
+    sec.hidden=false;
+    box.innerHTML=r.users.length?r.users.map(u=>`<button class="conv" data-act="go" data-go="chat:${esc(u.username)}">${avatar(u)}<span class="conv-t"><b>${esc(u.display)}</b><small>@${esc(u.username)}</small></span></button>`).join('')
+      :`<div class="empty"><b>Tidak ada pengguna “${esc(q)}”</b><span>Pastikan temanmu sudah mendaftar, lalu coba nama penggunanya.</span></div>`;
+  }catch(e){if(!authErr(e))toast(e.message)}
+}
+
+function vChat(){
+  return `<div class="chat"><header class="chat-head"><div class="chat-who" id="chat-who"></div></header>
+  <div class="msgs" id="msgs" aria-live="polite"></div>
+  <form class="composer" data-form="chat"><textarea id="chat-input" rows="1" maxlength="1000" placeholder="Tulis pesan…" aria-label="Tulis pesan"></textarea><button class="send" type="submit" aria-label="Kirim">${ic('send')}</button></form></div>`;
+}
+async function openChat(name){
+  CHAT.peer=null;CHAT.ids=new Set();CHAT.last=0;
+  const who=$('#chat-who'),box=$('#msgs');
+  who.innerHTML='<span class="muted">Memuat…</span>';
+  try{const r=await api('messages&with='+encodeURIComponent(name));
+    if(view.type!=='chat'||view.arg!==name)return;   // pengguna sudah pindah halaman
+    CHAT.peer=r.peer;setUnread(r.unread);seenUnread.set(r.peer.username,0);
+    who.innerHTML=`${avatar(r.peer)}<span><b>${esc(r.peer.display)}</b><small>@${esc(r.peer.username)}</small></span>`;
+    box.dataset.day='';
+    if(r.messages.length)addMsgs(r.messages,true);
+    else box.innerHTML=`<p class="msgs-empty">Belum ada pesan. Sapa ${esc(r.peer.display)} dulu!</p>`;
+    if(innerWidth>760)$('#chat-input').focus();
+  }catch(e){if(view.type==='chat'&&!authErr(e)){who.innerHTML='';box.innerHTML=`<p class="msgs-empty">${esc(e.message)}</p>`}}
+}
+function addMsgs(list,toBottom){
+  const box=$('#msgs');if(!box)return;
+  const fresh=list.filter(m=>!CHAT.ids.has(m.id));if(!fresh.length)return;
+  const stick=toBottom||box.scrollHeight-box.scrollTop-box.clientHeight<90;
+  box.querySelector('.msgs-empty')?.remove();
+  let lastDay=box.dataset.day||'';
+  const html=fresh.map(m=>{CHAT.ids.add(m.id);CHAT.last=Math.max(CHAT.last,m.id);
+    const d=new Date(m.time),day=d.toDateString();let sep='';
+    if(day!==lastDay){lastDay=day;sep=`<div class="day">${esc(dayLabel(d))}</div>`}
+    return sep+`<div class="msg ${m.mine?'me':'them'}"><div class="bub">${esc(m.text)}<small>${hm(d)}</small></div></div>`}).join('');
+  box.dataset.day=lastDay;box.insertAdjacentHTML('beforeend',html);
+  if(stick)box.scrollTop=box.scrollHeight;
+}
+// ambil pesan baru saja (id > CHAT.last); kalau sedang berjalan, ulangi setelah selesai
+async function pollChat(){
+  if(!CHAT.peer)return;
+  if(CHAT.busy){CHAT.again=true;return}
+  CHAT.busy=true;
+  try{do{CHAT.again=false;if(!CHAT.peer)break;
+      const name=CHAT.peer.username;
+      const r=await api('messages&with='+encodeURIComponent(name)+'&after='+CHAT.last);
+      if(!CHAT.peer||CHAT.peer.username!==name||view.type!=='chat')break;
+      addMsgs(r.messages);setUnread(r.unread);
+    }while(CHAT.again)}
+  catch(e){authErr(e)}
+  finally{CHAT.busy=false}
+}
+async function sendMsg(){
+  const ta=$('#chat-input');if(!ta||!CHAT.peer||sending)return;
+  const text=ta.value.trim();if(!text)return;
+  sending=true;
+  try{await api('send',jpost({to:CHAT.peer.username,text}));ta.value='';ta.style.height='auto';
+    // ambil lewat polling supaya urutannya benar jika lawan bicara juga baru mengirim
+    await pollChat();const box=$('#msgs');if(box)box.scrollTop=box.scrollHeight}
+  catch(e){if(!authErr(e))toast(e.message)}
+  finally{sending=false;ta.focus()}
+}
+
+async function pollNow(){
+  if(!SERVER||!ME)return;
+  try{if(view.type==='chat'&&CHAT.peer)await pollChat();
+    else if(view.type!=='chat')await loadConvs()}
+  catch(e){authErr(e)}
+}
+function schedulePoll(){clearTimeout(pollT);pollT=setTimeout(async()=>{await pollNow();schedulePoll()},document.hidden?10000:3000)}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)pollNow()});
+
 /* ============ events ============ */
 document.addEventListener('click',e=>{
   const el=e.target.closest('[data-act]');
@@ -600,6 +764,9 @@ document.addEventListener('click',e=>{
             const ci=P.seq.indexOf(id);if(ci>=0){P.seq.splice(ci,1);if(ci<P.pos)P.pos--}P.ctx=P.ctx.filter(x=>x!==id);
             save();toast('File dihapus');refresh()})
           .catch(err=>toast('Gagal menghapus: '+err.message))}});break}
+    case 'authmode':AUTH_MODE=el.dataset.mode==='register'?'register':'login';renderMain(true);break;
+    case 'logout':api('logout',jpost({})).catch(()=>{}).then(()=>{resetAccount();toast('Kamu sudah keluar');renderSide();
+      if(view.type==='messages'||view.type==='chat')renderMain(true)});break;
     case 'upload':$('#file').click();break;
     case 'togglepanel':S.panel=!S.panel;save();layout();renderPanel();renderPlayer();break;
     case 'openpanel':if(!S.panel){S.panel=true;save();layout();renderPanel();renderPlayer()}break;
@@ -629,6 +796,17 @@ document.addEventListener('change',e=>{
   if(e.target.matches('[data-seek]')){seeking=false;const t=get(P.cur);if(t)seek(e.target.value/1000*t.dur);else e.target.value=0}
   if(e.target.id==='vol')save();
 });
+document.addEventListener('submit',e=>{
+  const f=e.target.closest('[data-form]');if(!f)return;e.preventDefault();
+  if(f.dataset.form==='auth')doAuth(f);else if(f.dataset.form==='chat')sendMsg();
+});
+document.addEventListener('keydown',e=>{
+  if(e.target.id==='chat-input'&&e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();sendMsg()}   // Shift+Enter = baris baru
+});
+document.addEventListener('input',e=>{
+  if(e.target.id==='chat-input'){const t=e.target;t.style.height='auto';t.style.height=Math.min(t.scrollHeight,140)+'px'}
+  if(e.target.id==='uq'){clearTimeout(uqT);const q=e.target.value.trim();uqT=setTimeout(()=>searchUsers(q),250)}
+});
 document.addEventListener('scroll',closeMenu,true);
 addEventListener('resize',()=>{closeMenu()});
 
@@ -641,10 +819,11 @@ $('#btn-panel-top').innerHTML=ic('panel');
 $('#btn-panel-close').innerHTML=ic('close');
 $('#pb-panel').innerHTML=ic('queue');
 $('#pb-like').innerHTML=ic('heart');
-$('#tabbar').innerHTML=`<button data-act="go" data-go="home">${ic('home','lg')}Beranda</button><button data-act="go" data-go="search">${ic('search','lg')}Cari</button><button data-act="go" data-go="library">${ic('library','lg')}Koleksi</button>`;
+$('#tabbar').innerHTML=`<button data-act="go" data-go="home">${ic('home','lg')}Beranda</button><button data-act="go" data-go="search">${ic('search','lg')}Cari</button><button data-act="go" data-go="library">${ic('library','lg')}Koleksi</button><button id="tab-msg" data-act="go" data-go="messages" hidden></button>`;
 clockTick();
 (async function boot(){
   try{SERVER=!!(await api('ping')).ok}catch(e){SERVER=false}
+  if(SERVER){try{ME=(await api('me')).user}catch(e){ME=null}}
   let d=null;
   if(SERVER){
     try{(await api('songs')).forEach(addServerSong)}catch(e){}
@@ -659,6 +838,7 @@ clockTick();
     if(t.local){P.ctx=LOCAL.map(x=>x.id);P.ctxKey='local'}else{P.ctx=TRACKS.filter(x=>x.album===t.album).map(x=>x.id);P.ctxKey='album:'+t.album}
     P.seq=P.ctx.slice();P.pos=P.seq.indexOf(P.cur);E.track=t}
   layout();refresh();renderMain(true);requestAnimationFrame(frame);
+  if(SERVER&&ME){pollNow();schedulePoll()}
 })();
 function clockTick(){const d=new Date();const p=n=>String(n).padStart(2,'0');
   $('#clock-t').textContent=`${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
